@@ -1,0 +1,75 @@
+/* Theme tokens. Dark is the base. Light applies from the OS setting unless
+   the user picked a theme with the toggle ([data-theme]), which always wins. */
+:root {
+  --tr-bg: #0a1628;
+  --tr-bg-elev: #0f1d33;
+  --tr-line: rgba(148, 163, 184, 0.12);
+  --tr-line-strong: rgba(148, 163, 184, 0.22);
+  --tr-body: #94a3b8;
+  --tr-body-dim: #64748b;
+  --tr-fg: #e2e8f0;
+  --tr-fg-bright: #f1f5f9;
+  --tr-signal: #3b82f6;
+  --tr-warn: #7dd3fc;
+  --tr-accent-green: #22c55e;
+}
+
+@media (prefers-color-scheme: light) {
+  :root:not([data-theme]) {
+    --tr-bg: #eef3fa;
+    --tr-bg-elev: #ffffff;
+    --tr-line: rgba(10, 22, 40, 0.1);
+    --tr-line-strong: rgba(10, 22, 40, 0.18);
+    --tr-body: #3f5169;
+    --tr-body-dim: #64748b;
+    --tr-fg: #14263f;
+    --tr-fg-bright: #0a1628;
+    --tr-signal: #2563eb;
+    --tr-warn: #0284c7;
+    --tr-accent-green: #16a34a;
+  }
+}
+
+:root[data-theme='light'] {
+  --tr-bg: #eef3fa;
+  --tr-bg-elev: #ffffff;
+  --tr-line: rgba(10, 22, 40, 0.1);
+  --tr-line-strong: rgba(10, 22, 40, 0.18);
+  --tr-body: #3f5169;
+  --tr-body-dim: #64748b;
+  --tr-fg: #14263f;
+  --tr-fg-bright: #0a1628;
+  --tr-signal: #2563eb;
+  --tr-warn: #0284c7;
+  --tr-accent-green: #16a34a;
+}
+
+:root[data-theme='dark'] {
+  --tr-bg: #0a1628;
+  --tr-bg-elev: #0f1d33;
+  --tr-line: rgba(148, 163, 184, 0.12);
+  --tr-line-strong: rgba(148, 163, 184, 0.22);
+  --tr-body: #94a3b8;
+  --tr-body-dim: #64748b;
+  --tr-fg: #e2e8f0;
+  --tr-fg-bright: #f1f5f9;
+  --tr-signal: #3b82f6;
+  --tr-warn: #7dd3fc;
+  --tr-accent-green: #22c55e;
+}
+
+html,
+body {
+  margin: 0;
+  padding: 0;
+  background: var(--tr-bg);
+}
+
+body {
+  font-family: var(--font-ibm-sans), system-ui, sans-serif;
+  color: var(--tr-body);
+}
+
+a {
+  color: inherit;
+}
