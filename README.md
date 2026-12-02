@@ -1,7 +1,7 @@
 # Tracks
 
 Backend and infrastructure for Tracks, a private track-sharing app for small invite-only projects.
-The frontend, a static single-page app, is not part of this repo.
+The frontend, a Next.js static single-page app, is in [frontend/](frontend/README.md).
 
 - Agent rules: [AGENTS.md](AGENTS.md)
 
@@ -35,17 +35,12 @@ infra/scripts/deploy.sh prod 60-observability # alarms + budget; confirm the SNS
 
 A Terraform version of the same stacks is in [infra/terraform](infra/terraform/README.md).
 
-Then publish the frontend: upload its static build to the bucket named in
-`/tracks/prod/buckets/site` and invalidate the distribution in
-`/tracks/prod/cloudfront/site-distribution-id`:
+Then build and publish the frontend. It reads the bucket, distribution, API URL and Cognito IDs
+from the `/tracks/prod/...` SSM handles below:
 
 ```bash
-aws s3 sync out/ "s3://$(aws ssm get-parameter --name /tracks/prod/buckets/site --query Parameter.Value --output text)" --delete
-aws cloudfront create-invalidation --paths '/*' --distribution-id "$(aws ssm get-parameter --name /tracks/prod/cloudfront/site-distribution-id --query Parameter.Value --output text)"
+cd frontend && npm install && npm run deploy -- prod
 ```
-
-The frontend reads its config (API URL, Cognito pool and client IDs) from the `/tracks/prod/...`
-handles below.
 
 Invite a user (Cognito emails them a temporary password):
 
@@ -76,7 +71,7 @@ infra/scripts/import-takeout.sh prod ~/Downloads/boombox-takeout --project "My P
 
 Add `--into "From Boombox"` to put everything under one folder.
 
-After changing a route or schema in `services/shared`, run `npm run openapi`, commit `services/openapi/openapi.json`, and regenerate the frontend's API client from it.
+After changing a route or schema in `services/shared`, run `npm run openapi`, then `npm run api-types` in `frontend/`, and commit both `services/openapi/openapi.json` and `frontend/api/types.ts`.
 
 | Stack | Creates | SSM handles |
 | --- | --- | --- |
