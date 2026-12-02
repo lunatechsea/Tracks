@@ -1,0 +1,25 @@
+{
+  "Parameters": {
+    "Environment": "prod",
+    "ApiHost": "api.tracks.example.com",
+    "CorsAllowedOrigins": "https://tracks.example.com,http://localhost:3008",
+    "HostedZoneId": "Z0123456789EXAMPLE",
+    "CertificateArn": "/tracks/prod/acm/certificate-arn",
+    "TableName": "/tracks/prod/data/table-name",
+    "TableArn": "/tracks/prod/data/table-arn",
+    "CognitoUserPoolId": "/tracks/prod/cognito/user-pool-id",
+    "CognitoAppClientId": "/tracks/prod/cognito/app-client-id",
+    "MediaBucketName": "/tracks/prod/buckets/media",
+    "MediaBucketArn": "/tracks/prod/buckets/media-arn",
+    "MediaHost": "/tracks/prod/media/host",
+    "CloudFrontKeyPairId": "/tracks/prod/cloudfront/key-pair-id",
+    "EmailIdentityArn": "/tracks/prod/email/identity-arn",
+    "MailDomain": "/tracks/prod/email/domain",
+    "ReplyToAddress": "hello@example.com",
+    "SiteHost": "/tracks/prod/site/host"
+  },
+  "Tags": {
+    "Environment": "prod",
+    "Owner": "admin@example.com"
+  }
+}

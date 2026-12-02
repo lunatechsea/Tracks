@@ -1,0 +1,22 @@
+# Copy to terraform.tfvars (or <env>.tfvars) and fill in.
+
+environment = "prod"
+owner       = "admin@example.com"
+
+hosted_zone_id = "Z0123456789EXAMPLE"
+app_host       = "tracks.example.com"
+# api_host     = "api.tracks.example.com"    # default: api.<app_host>
+# media_host   = "media.tracks.example.com"  # default: media.<app_host>
+extra_cors_origins = ["http://localhost:3008"]
+
+mail_domain = "example.com"
+# mail_from_domain = "mail.example.com"      # default: mail.<mail_domain>
+reply_to_address = "hello@example.com"
+
+alert_email        = "admin@example.com"
+monthly_budget_usd = 5
+
+# project             = "tracks"
+# aws_region          = "us-east-1"
+# signing_key_version = 1
+# deletion_protection = true

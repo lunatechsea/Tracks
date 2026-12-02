@@ -1,0 +1,16 @@
+{
+  "Parameters": {
+    "Environment": "prod",
+    "AlertEmail": "admin@example.com",
+    "MonthlyBudgetUsd": "5",
+    "HttpApiId": "/tracks/prod/api/http-api-id",
+    "ApiFunctionName": "/tracks/prod/lambda/api-function-name",
+    "ProcessorFunctionName": "/tracks/prod/lambda/processor-function-name",
+    "ProcessingQueueArn": "/tracks/prod/media/processing-queue-arn",
+    "ProcessingDlqArn": "/tracks/prod/media/processing-dlq-arn"
+  },
+  "Tags": {
+    "Environment": "prod",
+    "Owner": "admin@example.com"
+  }
+}

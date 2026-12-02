@@ -1,0 +1,53 @@
+AWSTemplateFormatVersion: "2010-09-09"
+Description: "Tracks - ACM certificate for the app, API and media hosts (us-east-1)."
+
+# One certificate covers <AppHost> and *.<AppHost>, so it serves:
+#   - the SPA CloudFront distribution (50-frontend)
+#   - the media CloudFront distribution (30-media)
+#   - the regional HTTP API custom domain (40-api)
+# CloudFront needs us-east-1 certs, and the API is in us-east-1 too, so one
+# cert does all three.
+#
+# First deploy waits for DNS validation (usually 5-30 minutes).
+
+Parameters:
+  Environment:
+    Type: String
+    AllowedValues: [nonprod, prod]
+    Description: Target environment.
+
+  AppHost:
+    Type: String
+    Description: App host, e.g. tracks.example.com. The cert also covers *.<AppHost>.
+
+  HostedZoneId:
+    Type: AWS::Route53::HostedZone::Id
+    Description: Route 53 hosted zone ID for example.com.
+
+Resources:
+  Certificate:
+    Type: AWS::CertificateManager::Certificate
+    Properties:
+      DomainName: !Ref AppHost
+      SubjectAlternativeNames:
+        - !Sub "*.${AppHost}"
+      ValidationMethod: DNS
+      # The wildcard validates with the same DNS record as its base name, so
+      # only the base name is listed (listing both makes CloudFormation try to
+      # create the same CNAME twice).
+      DomainValidationOptions:
+        - DomainName: !Ref AppHost
+          HostedZoneId: !Ref HostedZoneId
+
+  SsmCertificateArn:
+    Type: AWS::SSM::Parameter
+    Properties:
+      Name: !Sub "/tracks/${Environment}/acm/certificate-arn"
+      Type: String
+      Value: !Ref Certificate
+      Description: ACM cert for the app host and its subdomains.
+
+Outputs:
+  CertificateArn:
+    Description: ACM certificate ARN.
+    Value: !Ref Certificate

@@ -1,0 +1,200 @@
+AWSTemplateFormatVersion: "2010-09-09"
+Description: "Tracks - frontend: CloudFront + OAC + security headers + Route 53 for the SPA."
+
+# Serves the frontend monorepo's Next.js static export (apps/tracks) from the
+# 10-data site bucket. The monorepo's scripts/deploy.sh reads the SSM handles
+# below (plus 10-data's /buckets/site) to publish and invalidate.
+#
+# CSP connect-src includes the media bucket's S3 endpoint because the browser
+# PUTs multipart parts to it with presigned URLs.
+
+Parameters:
+  Environment:
+    Type: String
+    AllowedValues: [nonprod, prod]
+    Description: Target environment.
+
+  SiteHost:
+    Type: String
+    Description: Public SPA host, e.g. tracks.example.com.
+
+  ApiHost:
+    Type: String
+    Description: API host allowed in the CSP, e.g. api.tracks.example.com.
+
+  MediaHost:
+    Type: String
+    Description: Media host allowed in the CSP, e.g. media.tracks.example.com.
+
+  HostedZoneId:
+    Type: AWS::Route53::HostedZone::Id
+    Description: Route 53 hosted zone ID for example.com.
+
+  CertificateArn:
+    Type: AWS::SSM::Parameter::Value<String>
+    Description: SSM key holding the 05-certificate ARN (/tracks/<env>/acm/certificate-arn).
+
+  UploadOrigin:
+    Type: AWS::SSM::Parameter::Value<String>
+    Description: SSM key holding the media bucket's upload origin (/tracks/<env>/media/upload-origin).
+
+  SiteBucketName:
+    Type: AWS::SSM::Parameter::Value<String>
+    Description: SSM key holding the 10-data site bucket name (/tracks/<env>/buckets/site).
+
+Resources:
+  OriginAccessControl:
+    Type: AWS::CloudFront::OriginAccessControl
+    Properties:
+      OriginAccessControlConfig:
+        Name: !Sub "tracks-${Environment}-site-oac"
+        OriginAccessControlOriginType: s3
+        SigningBehavior: always
+        SigningProtocol: sigv4
+
+  SecurityHeadersPolicy:
+    Type: AWS::CloudFront::ResponseHeadersPolicy
+    Properties:
+      ResponseHeadersPolicyConfig:
+        Name: !Sub "tracks-${Environment}-site-headers"
+        Comment: HSTS, standard security headers and CSP for the Tracks SPA.
+        SecurityHeadersConfig:
+          StrictTransportSecurity:
+            AccessControlMaxAgeSec: 63072000
+            IncludeSubdomains: true
+            Preload: true
+            Override: true
+          ContentTypeOptions:
+            Override: true
+          FrameOptions:
+            FrameOption: DENY
+            Override: true
+          ReferrerPolicy:
+            ReferrerPolicy: no-referrer
+            Override: true
+          # 'unsafe-inline' scripts are needed for Next.js static-export
+          # hydration and the theme init script.
+          ContentSecurityPolicy:
+            ContentSecurityPolicy: !Sub >-
+              default-src 'self';
+              script-src 'self' 'unsafe-inline';
+              style-src 'self' 'unsafe-inline';
+              img-src 'self' data: blob:;
+              font-src 'self' data:;
+              media-src 'self' blob: https://${MediaHost};
+              connect-src 'self' https://${ApiHost} https://${MediaHost} ${UploadOrigin} https://cognito-idp.${AWS::Region}.amazonaws.com;
+              worker-src 'self' blob:;
+              frame-ancestors 'none';
+              base-uri 'self';
+              form-action 'self'
+            Override: true
+        CustomHeadersConfig:
+          Items:
+            - Header: Permissions-Policy
+              Value: "geolocation=(), camera=(), microphone=(), interest-cohort=()"
+              Override: true
+
+  Distribution:
+    Type: AWS::CloudFront::Distribution
+    Properties:
+      DistributionConfig:
+        Enabled: true
+        HttpVersion: http2and3
+        IPV6Enabled: true
+        Comment: !Sub "Tracks ${Environment} site"
+        DefaultRootObject: index.html
+        PriceClass: PriceClass_100
+        Aliases: [!Ref SiteHost]
+        ViewerCertificate:
+          AcmCertificateArn: !Ref CertificateArn
+          MinimumProtocolVersion: TLSv1.2_2021
+          SslSupportMethod: sni-only
+        Origins:
+          - Id: s3-origin
+            DomainName: !Sub "${SiteBucketName}.s3.${AWS::Region}.amazonaws.com"
+            OriginAccessControlId: !Ref OriginAccessControl
+            S3OriginConfig:
+              OriginAccessIdentity: ""
+        DefaultCacheBehavior:
+          TargetOriginId: s3-origin
+          ViewerProtocolPolicy: redirect-to-https
+          AllowedMethods: [GET, HEAD, OPTIONS]
+          CachedMethods: [GET, HEAD]
+          Compress: true
+          CachePolicyId: 658327ea-f89d-4fab-a63d-7e88639e58f6  # CachingOptimized (AWS-managed)
+          ResponseHeadersPolicyId: !Ref SecurityHeadersPolicy
+        # S3 returns 403 for missing keys behind OAC; map both to the
+        # Next.js export's 404.html.
+        CustomErrorResponses:
+          - ErrorCode: 403
+            ResponseCode: 404
+            ResponsePagePath: /404.html
+            ErrorCachingMinTTL: 60
+          - ErrorCode: 404
+            ResponseCode: 404
+            ResponsePagePath: /404.html
+            ErrorCachingMinTTL: 60
+
+  SiteBucketPolicy:
+    Type: AWS::S3::BucketPolicy
+    Properties:
+      Bucket: !Ref SiteBucketName
+      PolicyDocument:
+        Version: "2012-10-17"
+        Statement:
+          - Sid: AllowCloudFrontOAC
+            Effect: Allow
+            Principal:
+              Service: cloudfront.amazonaws.com
+            Action: s3:GetObject
+            Resource: !Sub "arn:aws:s3:::${SiteBucketName}/*"
+            Condition:
+              StringEquals:
+                AWS:SourceArn: !Sub "arn:aws:cloudfront::${AWS::AccountId}:distribution/${Distribution}"
+
+  SiteRecordIPv4:
+    Type: AWS::Route53::RecordSet
+    Properties:
+      HostedZoneId: !Ref HostedZoneId
+      Name: !Ref SiteHost
+      Type: A
+      AliasTarget:
+        DNSName: !GetAtt Distribution.DomainName
+        HostedZoneId: Z2FDTNDATAQYW2  # global CloudFront hosted zone
+        EvaluateTargetHealth: false
+
+  SiteRecordIPv6:
+    Type: AWS::Route53::RecordSet
+    Properties:
+      HostedZoneId: !Ref HostedZoneId
+      Name: !Ref SiteHost
+      Type: AAAA
+      AliasTarget:
+        DNSName: !GetAtt Distribution.DomainName
+        HostedZoneId: Z2FDTNDATAQYW2
+        EvaluateTargetHealth: false
+
+  # -- SSM handles read by the frontend repo's scripts/deploy.sh ----------------
+  SsmDistributionId:
+    Type: AWS::SSM::Parameter
+    Properties:
+      Name: !Sub "/tracks/${Environment}/cloudfront/site-distribution-id"
+      Type: String
+      Value: !Ref Distribution
+      Description: SPA CloudFront distribution id, for invalidations.
+
+  SsmSiteHost:
+    Type: AWS::SSM::Parameter
+    Properties:
+      Name: !Sub "/tracks/${Environment}/site/host"
+      Type: String
+      Value: !Ref SiteHost
+      Description: Public SPA host.
+
+Outputs:
+  DistributionId:
+    Value: !Ref Distribution
+  DistributionDomainName:
+    Value: !GetAtt Distribution.DomainName
+  SiteHost:
+    Value: !Ref SiteHost

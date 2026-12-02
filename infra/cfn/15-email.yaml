@@ -1,0 +1,118 @@
+AWSTemplateFormatVersion: "2010-09-09"
+Description: "Tracks - SES domain identity with Easy DKIM and a custom MAIL FROM domain."
+
+# Cognito (20-auth) sends invites and password resets through this
+# identity. The custom MAIL FROM domain makes SPF align with the sending
+# domain.
+#
+# Not here, on purpose: the apex SPF and DMARC records. The apex domain's
+# inbound mail is elsewhere, and those records already exist outside
+# CloudFormation. The custom MAIL FROM domain carries SES's SPF, so the apex
+# SPF needs no change.
+#
+# The identity is retained on stack delete: it is domain-wide and other
+# senders may come to rely on it.
+
+Parameters:
+  Environment:
+    Type: String
+    AllowedValues: [nonprod, prod]
+    Description: Target environment.
+
+  MailDomain:
+    Type: String
+    Description: Domain to verify for sending, e.g. example.com.
+
+  MailFromDomain:
+    Type: String
+    Description: Custom MAIL FROM subdomain, e.g. mail.example.com.
+
+  HostedZoneId:
+    Type: AWS::Route53::HostedZone::Id
+    Description: Route 53 hosted zone ID for MailDomain.
+
+Resources:
+  EmailIdentity:
+    Type: AWS::SES::EmailIdentity
+    DeletionPolicy: Retain
+    UpdateReplacePolicy: Retain
+    Properties:
+      EmailIdentity: !Ref MailDomain
+      DkimAttributes:
+        SigningEnabled: true
+      DkimSigningAttributes:
+        NextSigningKeyLength: RSA_2048_BIT
+      MailFromAttributes:
+        MailFromDomain: !Ref MailFromDomain
+        BehaviorOnMxFailure: USE_DEFAULT_VALUE
+
+  DkimRecord1:
+    Type: AWS::Route53::RecordSet
+    Properties:
+      HostedZoneId: !Ref HostedZoneId
+      Name: !GetAtt EmailIdentity.DkimDNSTokenName1
+      Type: CNAME
+      TTL: "1800"
+      ResourceRecords:
+        - !GetAtt EmailIdentity.DkimDNSTokenValue1
+
+  DkimRecord2:
+    Type: AWS::Route53::RecordSet
+    Properties:
+      HostedZoneId: !Ref HostedZoneId
+      Name: !GetAtt EmailIdentity.DkimDNSTokenName2
+      Type: CNAME
+      TTL: "1800"
+      ResourceRecords:
+        - !GetAtt EmailIdentity.DkimDNSTokenValue2
+
+  DkimRecord3:
+    Type: AWS::Route53::RecordSet
+    Properties:
+      HostedZoneId: !Ref HostedZoneId
+      Name: !GetAtt EmailIdentity.DkimDNSTokenName3
+      Type: CNAME
+      TTL: "1800"
+      ResourceRecords:
+        - !GetAtt EmailIdentity.DkimDNSTokenValue3
+
+  MailFromMxRecord:
+    Type: AWS::Route53::RecordSet
+    Properties:
+      HostedZoneId: !Ref HostedZoneId
+      Name: !Ref MailFromDomain
+      Type: MX
+      TTL: "1800"
+      ResourceRecords:
+        - !Sub "10 feedback-smtp.${AWS::Region}.amazonses.com"
+
+  MailFromSpfRecord:
+    Type: AWS::Route53::RecordSet
+    Properties:
+      HostedZoneId: !Ref HostedZoneId
+      Name: !Ref MailFromDomain
+      Type: TXT
+      TTL: "1800"
+      ResourceRecords:
+        - '"v=spf1 include:amazonses.com ~all"'
+
+  # -- SSM handles -------------------------------------------------------
+  SsmIdentityArn:
+    Type: AWS::SSM::Parameter
+    Properties:
+      Name: !Sub "/tracks/${Environment}/email/identity-arn"
+      Type: String
+      Value: !Sub "arn:${AWS::Partition}:ses:${AWS::Region}:${AWS::AccountId}:identity/${MailDomain}"
+      Description: SES identity ARN, for Cognito's EmailConfiguration.SourceArn.
+
+  SsmMailDomain:
+    Type: AWS::SSM::Parameter
+    Properties:
+      Name: !Sub "/tracks/${Environment}/email/domain"
+      Type: String
+      Value: !Ref MailDomain
+      Description: Verified sending domain.
+
+Outputs:
+  IdentityArn:
+    Value: !Sub "arn:${AWS::Partition}:ses:${AWS::Region}:${AWS::AccountId}:identity/${MailDomain}"

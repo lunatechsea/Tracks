@@ -1,0 +1,247 @@
+AWSTemplateFormatVersion: "2010-09-09"
+Description: "Tracks - observability: alarms, ops-alerts topic and a monthly cost budget."
+
+# Every alarm and the budget notify one SNS topic with an email subscription
+# (confirm it from the inbox once).
+#
+# The 5xx alarm uses API Gateway's metric, not Lambda Errors, because the
+# handler turns its own errors into 500s. Throttles matter because the
+# account's concurrency limit is shared with other workloads. Processor errors
+# are crashes and timeouts; bad files are marked failed instead. The budget
+# filters on the Project tag, which must be an active cost allocation tag.
+
+Parameters:
+  Environment:
+    Type: String
+    AllowedValues: [nonprod, prod]
+    Description: Target environment.
+
+  AlertEmail:
+    Type: String
+    Description: Inbox for alarms and budget alerts.
+
+  MonthlyBudgetUsd:
+    Type: Number
+    MinValue: 1
+    Description: Monthly cost budget for Project=tracks, in USD.
+
+  HttpApiId:
+    Type: AWS::SSM::Parameter::Value<String>
+    Description: SSM key holding the HTTP API id (/tracks/<env>/api/http-api-id).
+
+  ApiFunctionName:
+    Type: AWS::SSM::Parameter::Value<String>
+    Description: SSM key holding the API Lambda name (/tracks/<env>/lambda/api-function-name).
+
+  ProcessorFunctionName:
+    Type: AWS::SSM::Parameter::Value<String>
+    Description: SSM key holding the processor Lambda name (/tracks/<env>/lambda/processor-function-name).
+
+  ProcessingQueueArn:
+    Type: AWS::SSM::Parameter::Value<String>
+    Description: SSM key holding the processing queue ARN (/tracks/<env>/media/processing-queue-arn).
+
+  ProcessingDlqArn:
+    Type: AWS::SSM::Parameter::Value<String>
+    Description: SSM key holding the processing DLQ ARN (/tracks/<env>/media/processing-dlq-arn).
+
+Resources:
+  AlertsTopic:
+    Type: AWS::SNS::Topic
+    Properties:
+      TopicName: !Sub "tracks-${Environment}-ops-alerts"
+      DisplayName: !Sub "Tracks ${Environment} alerts"
+
+  AlertsEmail:
+    Type: AWS::SNS::Subscription
+    Properties:
+      TopicArn: !Ref AlertsTopic
+      Protocol: email
+      Endpoint: !Ref AlertEmail
+
+  # CloudWatch alarms in this account can publish without a policy; AWS
+  # Budgets needs one.
+  AlertsTopicPolicy:
+    Type: AWS::SNS::TopicPolicy
+    Properties:
+      Topics: [!Ref AlertsTopic]
+      PolicyDocument:
+        Version: "2012-10-17"
+        Statement:
+          - Sid: AllowCloudWatchAlarms
+            Effect: Allow
+            Principal:
+              Service: cloudwatch.amazonaws.com
+            Action: sns:Publish
+            Resource: !Ref AlertsTopic
+            Condition:
+              StringEquals:
+                aws:SourceAccount: !Ref AWS::AccountId
+          - Sid: AllowBudgets
+            Effect: Allow
+            Principal:
+              Service: budgets.amazonaws.com
+            Action: sns:Publish
+            Resource: !Ref AlertsTopic
+            Condition:
+              StringEquals:
+                aws:SourceAccount: !Ref AWS::AccountId
+
+  Api5xxAlarm:
+    Type: AWS::CloudWatch::Alarm
+    Properties:
+      AlarmName: !Sub "tracks-${Environment}-api-5xx"
+      AlarmDescription: The Tracks API returned a 5xx. Check /aws/lambda/tracks-<env>-api for the requestId.
+      Namespace: AWS/ApiGateway
+      MetricName: 5xx
+      Dimensions:
+        - Name: ApiId
+          Value: !Ref HttpApiId
+        - Name: Stage
+          Value: $default
+      Statistic: Sum
+      Period: 300
+      EvaluationPeriods: 1
+      Threshold: 1
+      ComparisonOperator: GreaterThanOrEqualToThreshold
+      TreatMissingData: notBreaching
+      AlarmActions: [!Ref AlertsTopic]
+      OKActions: [!Ref AlertsTopic]
+
+  ApiErrorsAlarm:
+    Type: AWS::CloudWatch::Alarm
+    Properties:
+      AlarmName: !Sub "tracks-${Environment}-api-lambda-errors"
+      AlarmDescription: The API Lambda crashed or timed out.
+      Namespace: AWS/Lambda
+      MetricName: Errors
+      Dimensions:
+        - Name: FunctionName
+          Value: !Ref ApiFunctionName
+      Statistic: Sum
+      Period: 300
+      EvaluationPeriods: 1
+      Threshold: 1
+      ComparisonOperator: GreaterThanOrEqualToThreshold
+      TreatMissingData: notBreaching
+      AlarmActions: [!Ref AlertsTopic]
+      OKActions: [!Ref AlertsTopic]
+
+  ApiThrottlesAlarm:
+    Type: AWS::CloudWatch::Alarm
+    Properties:
+      AlarmName: !Sub "tracks-${Environment}-api-lambda-throttles"
+      AlarmDescription: The API Lambda was throttled (account concurrency is shared with other workloads).
+      Namespace: AWS/Lambda
+      MetricName: Throttles
+      Dimensions:
+        - Name: FunctionName
+          Value: !Ref ApiFunctionName
+      Statistic: Sum
+      Period: 300
+      EvaluationPeriods: 1
+      Threshold: 1
+      ComparisonOperator: GreaterThanOrEqualToThreshold
+      TreatMissingData: notBreaching
+      AlarmActions: [!Ref AlertsTopic]
+      OKActions: [!Ref AlertsTopic]
+
+  ProcessorErrorsAlarm:
+    Type: AWS::CloudWatch::Alarm
+    Properties:
+      AlarmName: !Sub "tracks-${Environment}-processor-errors"
+      AlarmDescription: The processor Lambda crashed or timed out (SQS will retry, then dead-letter).
+      Namespace: AWS/Lambda
+      MetricName: Errors
+      Dimensions:
+        - Name: FunctionName
+          Value: !Ref ProcessorFunctionName
+      Statistic: Sum
+      Period: 300
+      EvaluationPeriods: 1
+      Threshold: 1
+      ComparisonOperator: GreaterThanOrEqualToThreshold
+      TreatMissingData: notBreaching
+      AlarmActions: [!Ref AlertsTopic]
+      OKActions: [!Ref AlertsTopic]
+
+  DlqDepthAlarm:
+    Type: AWS::CloudWatch::Alarm
+    Properties:
+      AlarmName: !Sub "tracks-${Environment}-processing-dlq"
+      AlarmDescription: A processing job failed 3 times and was dead-lettered. Fix the cause, then run requeue-unprocessed.sh.
+      Namespace: AWS/SQS
+      MetricName: ApproximateNumberOfMessagesVisible
+      Dimensions:
+        - Name: QueueName
+          Value: !Select [5, !Split [":", !Ref ProcessingDlqArn]]
+      Statistic: Maximum
+      Period: 300
+      EvaluationPeriods: 1
+      Threshold: 1
+      ComparisonOperator: GreaterThanOrEqualToThreshold
+      TreatMissingData: notBreaching
+      AlarmActions: [!Ref AlertsTopic]
+      OKActions: [!Ref AlertsTopic]
+
+  ProcessingBacklogAlarm:
+    Type: AWS::CloudWatch::Alarm
+    Properties:
+      AlarmName: !Sub "tracks-${Environment}-processing-backlog"
+      AlarmDescription: A processing job has waited over 30 minutes.
+      Namespace: AWS/SQS
+      MetricName: ApproximateAgeOfOldestMessage
+      Dimensions:
+        - Name: QueueName
+          Value: !Select [5, !Split [":", !Ref ProcessingQueueArn]]
+      Statistic: Maximum
+      Period: 300
+      EvaluationPeriods: 1
+      Threshold: 1800
+      ComparisonOperator: GreaterThanThreshold
+      TreatMissingData: notBreaching
+      AlarmActions: [!Ref AlertsTopic]
+      OKActions: [!Ref AlertsTopic]
+
+  CostBudget:
+    Type: AWS::Budgets::Budget
+    Properties:
+      Budget:
+        BudgetName: !Sub "tracks-${Environment}"
+        BudgetType: COST
+        TimeUnit: MONTHLY
+        BudgetLimit:
+          Amount: !Ref MonthlyBudgetUsd
+          Unit: USD
+        CostFilters:
+          TagKeyValue:
+            - "user:Project$tracks"
+      NotificationsWithSubscribers:
+        - Notification:
+            NotificationType: ACTUAL
+            ComparisonOperator: GREATER_THAN
+            Threshold: 80
+            ThresholdType: PERCENTAGE
+          Subscribers:
+            - SubscriptionType: SNS
+              Address: !Ref AlertsTopic
+        - Notification:
+            NotificationType: FORECASTED
+            ComparisonOperator: GREATER_THAN
+            Threshold: 100
+            ThresholdType: PERCENTAGE
+          Subscribers:
+            - SubscriptionType: SNS
+              Address: !Ref AlertsTopic
+
+  SsmAlertsTopicArn:
+    Type: AWS::SSM::Parameter
+    Properties:
+      Name: !Sub "/tracks/${Environment}/observability/alerts-topic-arn"
+      Type: String
+      Value: !Ref AlertsTopic
+      Description: Ops alerts topic for Tracks alarms and budget notifications.
+
+Outputs:
+  AlertsTopicArn:
+    Value: !Ref AlertsTopic

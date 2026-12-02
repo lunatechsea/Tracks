@@ -1,0 +1,142 @@
+AWSTemplateFormatVersion: "2010-09-09"
+Description: "Tracks - data layer: DynamoDB table, site bucket, Lambda code bucket."
+
+# TTL on `ttl` expires Invite items. 50-frontend attaches the site bucket's
+# OAC policy; the media bucket is in 30-media.
+
+Parameters:
+  Environment:
+    Type: String
+    AllowedValues: [nonprod, prod]
+    Description: Target environment.
+
+Resources:
+  Table:
+    Type: AWS::DynamoDB::Table
+    DeletionPolicy: Retain
+    UpdateReplacePolicy: Retain
+    Properties:
+      TableName: !Sub "tracks-${Environment}-table"
+      BillingMode: PAY_PER_REQUEST
+      AttributeDefinitions:
+        - AttributeName: PK
+          AttributeType: S
+        - AttributeName: SK
+          AttributeType: S
+        - AttributeName: GSI1PK
+          AttributeType: S
+        - AttributeName: GSI1SK
+          AttributeType: S
+      KeySchema:
+        - AttributeName: PK
+          KeyType: HASH
+        - AttributeName: SK
+          KeyType: RANGE
+      GlobalSecondaryIndexes:
+        - IndexName: GSI1
+          KeySchema:
+            - AttributeName: GSI1PK
+              KeyType: HASH
+            - AttributeName: GSI1SK
+              KeyType: RANGE
+          Projection:
+            ProjectionType: ALL
+      TimeToLiveSpecification:
+        AttributeName: ttl
+        Enabled: true
+      PointInTimeRecoverySpecification:
+        PointInTimeRecoveryEnabled: true
+      DeletionProtectionEnabled: true
+
+  SiteBucket:
+    Type: AWS::S3::Bucket
+    DeletionPolicy: Retain
+    UpdateReplacePolicy: Retain
+    Properties:
+      BucketName: !Sub "tracks-${Environment}-site-${AWS::AccountId}"
+      PublicAccessBlockConfiguration:
+        BlockPublicAcls: true
+        BlockPublicPolicy: true
+        IgnorePublicAcls: true
+        RestrictPublicBuckets: true
+      OwnershipControls:
+        Rules:
+          - ObjectOwnership: BucketOwnerEnforced
+      BucketEncryption:
+        ServerSideEncryptionConfiguration:
+          - ServerSideEncryptionByDefault:
+              SSEAlgorithm: AES256
+      # Versioning off: each deploy overwrites in place; rollback is a
+      # re-deploy of a known-good build.
+
+  LambdaCodeBucket:
+    Type: AWS::S3::Bucket
+    DeletionPolicy: Retain
+    UpdateReplacePolicy: Retain
+    Properties:
+      BucketName: !Sub "tracks-${Environment}-lambda-code-${AWS::AccountId}"
+      PublicAccessBlockConfiguration:
+        BlockPublicAcls: true
+        BlockPublicPolicy: true
+        IgnorePublicAcls: true
+        RestrictPublicBuckets: true
+      OwnershipControls:
+        Rules:
+          - ObjectOwnership: BucketOwnerEnforced
+      BucketEncryption:
+        ServerSideEncryptionConfiguration:
+          - ServerSideEncryptionByDefault:
+              SSEAlgorithm: AES256
+      VersioningConfiguration:
+        Status: Enabled
+      LifecycleConfiguration:
+        Rules:
+          - Id: ExpireOldLambdaArtifacts
+            Status: Enabled
+            NoncurrentVersionExpiration:
+              NoncurrentDays: 30
+            AbortIncompleteMultipartUpload:
+              DaysAfterInitiation: 1
+
+  # -- SSM handles (/tracks/<env>/<domain>/<key>) ------------------------
+  SsmTableName:
+    Type: AWS::SSM::Parameter
+    Properties:
+      Name: !Sub "/tracks/${Environment}/data/table-name"
+      Type: String
+      Value: !Ref Table
+      Description: DynamoDB single-table name.
+
+  SsmTableArn:
+    Type: AWS::SSM::Parameter
+    Properties:
+      Name: !Sub "/tracks/${Environment}/data/table-arn"
+      Type: String
+      Value: !GetAtt Table.Arn
+      Description: DynamoDB single-table ARN, for IAM scoping.
+
+  SsmSiteBucket:
+    Type: AWS::SSM::Parameter
+    Properties:
+      Name: !Sub "/tracks/${Environment}/buckets/site"
+      Type: String
+      Value: !Ref SiteBucket
+      Description: SPA bucket name, read by the frontend repo's scripts/deploy.sh.
+
+  SsmLambdaCodeBucket:
+    Type: AWS::SSM::Parameter
+    Properties:
+      Name: !Sub "/tracks/${Environment}/buckets/lambda-code"
+      Type: String
+      Value: !Ref LambdaCodeBucket
+      Description: Lambda artifact bucket, used by infra/scripts/deploy.sh.
+
+Outputs:
+  TableName:
+    Value: !Ref Table
+  TableArn:
+    Value: !GetAtt Table.Arn
+  SiteBucketName:
+    Value: !Ref SiteBucket
+  LambdaCodeBucketName:
+    Value: !Ref LambdaCodeBucket

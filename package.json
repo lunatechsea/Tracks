@@ -1,0 +1,31 @@
+{
+  "name": "tracks",
+  "version": "0.1.0",
+  "private": true,
+  "type": "module",
+  "engines": {
+    "node": ">=24"
+  },
+  "workspaces": [
+    "services/*"
+  ],
+  "scripts": {
+    "lint": "eslint .",
+    "typecheck": "tsc -p tsconfig.json",
+    "test": "vitest run",
+    "cfn-lint": "infra/scripts/cfn-lint.sh",
+    "verify": "npm run lint && npm run typecheck && npm run test && npm run openapi-check && npm run cfn-lint",
+    "openapi": "node services/openapi/src/build.ts",
+    "openapi-check": "node services/openapi/src/build.ts --check"
+  },
+  "devDependencies": {
+    "@eslint/js": "10.0.1",
+    "@types/aws-lambda": "8.10.164",
+    "@types/node": "24.9.2",
+    "esbuild": "0.28.2",
+    "eslint": "10.16.0",
+    "typescript": "6.0.3",
+    "typescript-eslint": "8.74.0",
+    "vitest": "5.1.2"
+  }
+}

@@ -1,0 +1,156 @@
+AWSTemplateFormatVersion: "2010-09-09"
+Description: "Tracks - processor: ffmpeg layer and the Lambda that turns originals into streaming previews."
+
+# Code and the layer are uploaded by `aws cloudformation package` (deploy.sh):
+# ../../dist/processor from build-lambdas.sh and ../../build/layers/ffmpeg
+# from build-ffmpeg-layer.sh.
+
+Metadata:
+  cfn-lint:
+    config:
+      ignore_checks:
+        - W3002  # Code/Content are local paths; `aws cloudformation package` rewrites them.
+
+Parameters:
+  Environment:
+    Type: String
+    AllowedValues: [nonprod, prod]
+    Description: Target environment.
+
+  TableName:
+    Type: AWS::SSM::Parameter::Value<String>
+    Description: SSM key holding the table name (/tracks/<env>/data/table-name).
+
+  TableArn:
+    Type: AWS::SSM::Parameter::Value<String>
+    Description: SSM key holding the table ARN (/tracks/<env>/data/table-arn).
+
+  MediaBucketName:
+    Type: AWS::SSM::Parameter::Value<String>
+    Description: SSM key holding the media bucket name (/tracks/<env>/buckets/media).
+
+  MediaBucketArn:
+    Type: AWS::SSM::Parameter::Value<String>
+    Description: SSM key holding the media bucket ARN (/tracks/<env>/buckets/media-arn).
+
+  ProcessingQueueArn:
+    Type: AWS::SSM::Parameter::Value<String>
+    Description: SSM key holding the processing queue ARN (/tracks/<env>/media/processing-queue-arn).
+
+Resources:
+  FfmpegLayer:
+    Type: AWS::Lambda::LayerVersion
+    Properties:
+      LayerName: !Sub "tracks-${Environment}-ffmpeg"
+      Description: ffmpeg + ffprobe 9.0.3 (LGPL, audio-only build) for AL2023 arm64; mounted at /opt/bin.
+      CompatibleArchitectures: [arm64]
+      CompatibleRuntimes: [nodejs24.x]
+      Content: ../../build/layers/ffmpeg
+
+  ProcessorLogGroup:
+    Type: AWS::Logs::LogGroup
+    Properties:
+      LogGroupName: !Sub "/aws/lambda/tracks-${Environment}-processor"
+      RetentionInDays: 30
+
+  ProcessorRole:
+    Type: AWS::IAM::Role
+    Properties:
+      RoleName: !Sub "FilesProcessorExecutionRole-${Environment}"
+      AssumeRolePolicyDocument:
+        Version: "2012-10-17"
+        Statement:
+          - Effect: Allow
+            Principal:
+              Service: lambda.amazonaws.com
+            Action: sts:AssumeRole
+      Policies:
+        - PolicyName: logs
+          PolicyDocument:
+            Version: "2012-10-17"
+            Statement:
+              - Effect: Allow
+                Action:
+                  - logs:CreateLogStream
+                  - logs:PutLogEvents
+                Resource: !GetAtt ProcessorLogGroup.Arn
+        - PolicyName: queue
+          PolicyDocument:
+            Version: "2012-10-17"
+            Statement:
+              - Effect: Allow
+                Action:
+                  - sqs:ReceiveMessage
+                  - sqs:DeleteMessage
+                  - sqs:GetQueueAttributes
+                  - sqs:ChangeMessageVisibility
+                Resource: !Ref ProcessingQueueArn
+        - PolicyName: media
+          PolicyDocument:
+            Version: "2012-10-17"
+            Statement:
+              - Effect: Allow
+                Action: s3:GetObject
+                Resource: !Sub "${MediaBucketArn}/originals/*"
+              - Effect: Allow
+                Action:
+                  - s3:PutObject
+                  - s3:DeleteObject  # a preview for a version deleted mid-job
+                Resource: !Sub "${MediaBucketArn}/previews/*"
+        - PolicyName: table
+          PolicyDocument:
+            Version: "2012-10-17"
+            Statement:
+              - Effect: Allow
+                Action:
+                  - dynamodb:GetItem
+                  - dynamodb:UpdateItem
+                Resource: !Ref TableArn
+
+  ProcessorFunction:
+    Type: AWS::Lambda::Function
+    Properties:
+      FunctionName: !Sub "tracks-${Environment}-processor"
+      Description: Transcodes uploaded originals to AAC previews.
+      Runtime: nodejs24.x
+      Architectures: [arm64]
+      Handler: index.handler
+      Code: ../../dist/processor
+      Layers:
+        - !Ref FfmpegLayer
+      MemorySize: 2048
+      Timeout: 600
+      EphemeralStorage:
+        Size: 10240  # a 5 GiB original plus its preview
+      Role: !GetAtt ProcessorRole.Arn
+      LoggingConfig:
+        LogGroup: !Ref ProcessorLogGroup
+      Environment:
+        Variables:
+          TABLE_NAME: !Ref TableName
+          MEDIA_BUCKET: !Ref MediaBucketName
+          FFMPEG_PATH: /opt/bin/ffmpeg
+          FFPROBE_PATH: /opt/bin/ffprobe
+
+  ProcessingEventSource:
+    Type: AWS::Lambda::EventSourceMapping
+    Properties:
+      FunctionName: !Ref ProcessorFunction
+      EventSourceArn: !Ref ProcessingQueueArn
+      BatchSize: 1
+      FunctionResponseTypes: [ReportBatchItemFailures]
+      # At most two jobs at once keeps cost and S3 load predictable.
+      ScalingConfig:
+        MaximumConcurrency: 2
+
+  SsmProcessorFunctionName:
+    Type: AWS::SSM::Parameter
+    Properties:
+      Name: !Sub "/tracks/${Environment}/lambda/processor-function-name"
+      Type: String
+      Value: !Ref ProcessorFunction
+      Description: Processor Lambda name (alarms in 60-observability).
+
+Outputs:
+  ProcessorFunctionName:
+    Value: !Ref ProcessorFunction

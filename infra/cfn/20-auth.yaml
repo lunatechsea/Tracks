@@ -1,0 +1,151 @@
+AWSTemplateFormatVersion: "2010-09-09"
+Description: "Tracks - auth: Cognito user pool (invite-only) and SPA app client."
+
+# Self sign-up is off: users exist only because an admin (seed script) or a
+# project owner or admin created them. The API authorizer (40-api) accepts
+# this client's ID tokens, which carry the caller's email and name.
+
+Parameters:
+  Environment:
+    Type: String
+    AllowedValues: [nonprod, prod]
+    Description: Target environment.
+
+  SiteHost:
+    Type: String
+    Description: Public SPA host, used in the invite email, e.g. tracks.example.com.
+
+  ReplyToAddress:
+    Type: String
+    Description: Monitored inbox that replies to no-reply mail go to.
+
+  EmailIdentityArn:
+    Type: AWS::SSM::Parameter::Value<String>
+    Description: SSM key holding the 15-email SES identity ARN (/tracks/<env>/email/identity-arn).
+
+  MailDomain:
+    Type: AWS::SSM::Parameter::Value<String>
+    Description: SSM key holding the verified sending domain (/tracks/<env>/email/domain).
+
+Conditions:
+  IsProd: !Equals [!Ref Environment, "prod"]
+
+Resources:
+  UserPool:
+    Type: AWS::Cognito::UserPool
+    # Recreating the pool changes its ID and orphans every user, so prod
+    # retains it and turns on deletion protection.
+    DeletionPolicy: !If [IsProd, Retain, Delete]
+    UpdateReplacePolicy: !If [IsProd, Retain, Delete]
+    Properties:
+      UserPoolName: !Sub "tracks-${Environment}"
+      DeletionProtection: !If [IsProd, ACTIVE, INACTIVE]
+      UsernameAttributes:
+        - email
+      UsernameConfiguration:
+        CaseSensitive: false
+      AutoVerifiedAttributes:
+        - email
+      AccountRecoverySetting:
+        RecoveryMechanisms:
+          - Name: verified_email
+            Priority: 1
+      Policies:
+        PasswordPolicy:
+          MinimumLength: 12
+          RequireLowercase: true
+          RequireUppercase: true
+          RequireNumbers: true
+          RequireSymbols: false
+          TemporaryPasswordValidityDays: 7
+      Schema:
+        - Name: email
+          AttributeDataType: String
+          Required: true
+          Mutable: true
+        - Name: name
+          AttributeDataType: String
+          Required: false
+          Mutable: true
+      MfaConfiguration: "OFF"
+      AdminCreateUserConfig:
+        AllowAdminCreateUserOnly: true
+        InviteMessageTemplate:
+          EmailSubject: "You're invited to Tracks"
+          EmailMessage: !Sub |
+            <p>You've been invited to Tracks, a private space for sharing tracks with your collaborators.</p>
+            <p>Sign in at <a href="https://${SiteHost}/sign-in">https://${SiteHost}/sign-in</a> with:</p>
+            <p>Email: {username}<br>Temporary password: {####}</p>
+            <p>You'll choose your own password the first time you sign in. The temporary password expires in 7 days.</p>
+      VerificationMessageTemplate:
+        DefaultEmailOption: CONFIRM_WITH_CODE
+        EmailSubject: "Your Tracks verification code"
+        EmailMessage: "Your Tracks verification code is {####}."
+      EmailConfiguration:
+        EmailSendingAccount: DEVELOPER
+        SourceArn: !Ref EmailIdentityArn
+        From: !Sub "Tracks <no-reply@${MailDomain}>"
+        ReplyToEmailAddress: !Ref ReplyToAddress
+
+  SpaClient:
+    Type: AWS::Cognito::UserPoolClient
+    Properties:
+      ClientName: !Sub "tracks-${Environment}-spa"
+      UserPoolId: !Ref UserPool
+      GenerateSecret: false
+      ExplicitAuthFlows:
+        - ALLOW_USER_SRP_AUTH
+        - ALLOW_REFRESH_TOKEN_AUTH
+      PreventUserExistenceErrors: ENABLED
+      EnableTokenRevocation: true
+      AccessTokenValidity: 60
+      IdTokenValidity: 60
+      RefreshTokenValidity: 30
+      TokenValidityUnits:
+        AccessToken: minutes
+        IdToken: minutes
+        RefreshToken: days
+      SupportedIdentityProviders:
+        - COGNITO
+      AllowedOAuthFlowsUserPoolClient: false
+
+  # Platform admins. The ID token lists it in `cognito:groups`,
+  # which the API's access check reads. Membership is managed only by
+  # infra/scripts/set-admin.sh.
+  AdminsGroup:
+    Type: AWS::Cognito::UserPoolGroup
+    Properties:
+      UserPoolId: !Ref UserPool
+      GroupName: admins
+      Description: Tracks platform admins. Managed by infra/scripts/set-admin.sh.
+
+  # -- SSM handles -------------------------------------------------------
+  SsmUserPoolId:
+    Type: AWS::SSM::Parameter
+    Properties:
+      Name: !Sub "/tracks/${Environment}/cognito/user-pool-id"
+      Type: String
+      Value: !Ref UserPool
+      Description: Cognito user pool id (SPA build config, API authorizer, seed script).
+
+  SsmUserPoolArn:
+    Type: AWS::SSM::Parameter
+    Properties:
+      Name: !Sub "/tracks/${Environment}/cognito/user-pool-arn"
+      Type: String
+      Value: !GetAtt UserPool.Arn
+      Description: Cognito user pool ARN, for IAM scoping (member invites).
+
+  SsmAppClientId:
+    Type: AWS::SSM::Parameter
+    Properties:
+      Name: !Sub "/tracks/${Environment}/cognito/app-client-id"
+      Type: String
+      Value: !Ref SpaClient
+      Description: SPA app client id (SPA build config, API authorizer audience).
+
+Outputs:
+  UserPoolId:
+    Value: !Ref UserPool
+  AppClientId:
+    Value: !Ref SpaClient

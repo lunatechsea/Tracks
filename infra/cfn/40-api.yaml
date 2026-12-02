@@ -1,0 +1,630 @@
+AWSTemplateFormatVersion: "2010-09-09"
+Description: "Tracks - API: HTTP API, Cognito JWT authorizer, API Lambda, custom domain."
+
+# W3002 (Code: paths only work with `aws cloudformation package`) is
+# expected: deploy.sh runs build-lambdas.sh and packages this stack first.
+Metadata:
+  cfn-lint:
+    config:
+      ignore_checks:
+        - W3002
+
+# The JWT authorizer's audience is the SPA client id, which matches the `aud`
+# claim of the Cognito ID tokens the SPA sends. Routes are declared in
+# services/shared/src/routes.ts and listed again here.
+
+Parameters:
+  Environment:
+    Type: String
+    AllowedValues: [nonprod, prod]
+    Description: Target environment.
+
+  ApiHost:
+    Type: String
+    Description: API custom domain, e.g. api.tracks.example.com.
+
+  CorsAllowedOrigins:
+    Type: CommaDelimitedList
+    Description: Origins allowed to call the API from a browser.
+
+  HostedZoneId:
+    Type: AWS::Route53::HostedZone::Id
+    Description: Route 53 hosted zone ID for example.com.
+
+  CertificateArn:
+    Type: AWS::SSM::Parameter::Value<String>
+    Description: SSM key holding the 05-certificate ARN.
+
+  TableName:
+    Type: AWS::SSM::Parameter::Value<String>
+    Description: SSM key holding the 10-data table name.
+
+  TableArn:
+    Type: AWS::SSM::Parameter::Value<String>
+    Description: SSM key holding the 10-data table ARN.
+
+  MediaBucketName:
+    Type: AWS::SSM::Parameter::Value<String>
+    Description: SSM key holding the 30-media bucket name (/tracks/<env>/buckets/media).
+
+  MediaBucketArn:
+    Type: AWS::SSM::Parameter::Value<String>
+    Description: SSM key holding the 30-media bucket ARN (/tracks/<env>/buckets/media-arn).
+
+  MediaHost:
+    Type: AWS::SSM::Parameter::Value<String>
+    Description: SSM key holding the media distribution host (/tracks/<env>/media/host).
+
+  CloudFrontKeyPairId:
+    Type: AWS::SSM::Parameter::Value<String>
+    Description: SSM key holding the URL-signing public key id (/tracks/<env>/cloudfront/key-pair-id).
+
+  EmailIdentityArn:
+    Type: AWS::SSM::Parameter::Value<String>
+    Description: SSM key holding the 15-email SES identity ARN (/tracks/<env>/email/identity-arn).
+
+  MailDomain:
+    Type: AWS::SSM::Parameter::Value<String>
+    Description: SSM key holding the verified sending domain (/tracks/<env>/email/domain).
+
+  ReplyToAddress:
+    Type: String
+    Description: Monitored inbox that replies to mention emails go to.
+
+  SiteHost:
+    Type: AWS::SSM::Parameter::Value<String>
+    Description: SSM key holding the SPA host, for links in emails (/tracks/<env>/site/host).
+
+  CognitoUserPoolId:
+    Type: AWS::SSM::Parameter::Value<String>
+    Description: SSM key holding the 20-auth user pool id.
+
+  CognitoAppClientId:
+    Type: AWS::SSM::Parameter::Value<String>
+    Description: SSM key holding the 20-auth SPA client id.
+
+Resources:
+  # -- HTTP API ----------------------------------------------------------
+  HttpApi:
+    Type: AWS::ApiGatewayV2::Api
+    Properties:
+      Name: !Sub "tracks-${Environment}-api"
+      ProtocolType: HTTP
+      Description: !Sub "Tracks ${Environment} API"
+      DisableExecuteApiEndpoint: true
+      CorsConfiguration:
+        AllowOrigins: !Ref CorsAllowedOrigins
+        AllowMethods: [GET, POST, PATCH, DELETE, OPTIONS]
+        AllowHeaders: [authorization, content-type]
+        MaxAge: 600
+
+  JwtAuthorizer:
+    Type: AWS::ApiGatewayV2::Authorizer
+    Properties:
+      ApiId: !Ref HttpApi
+      Name: cognito-jwt
+      AuthorizerType: JWT
+      IdentitySource: ["$request.header.Authorization"]
+      JwtConfiguration:
+        Audience: [!Ref CognitoAppClientId]
+        Issuer: !Sub "https://cognito-idp.${AWS::Region}.amazonaws.com/${CognitoUserPoolId}"
+
+  ApiAccessLogGroup:
+    Type: AWS::Logs::LogGroup
+    Properties:
+      LogGroupName: !Sub "/aws/apigateway/tracks-${Environment}-api"
+      RetentionInDays: 30
+
+  HttpApiStage:
+    Type: AWS::ApiGatewayV2::Stage
+    # Route-level throttles name their routes, which must exist first.
+    DependsOn: [RouteAddMember, RouteStartUpload, RouteCreateComment]
+    Properties:
+      ApiId: !Ref HttpApi
+      StageName: $default
+      AutoDeploy: true
+      DefaultRouteSettings:
+        ThrottlingRateLimit: 20
+        ThrottlingBurstLimit: 40
+      # Tighter limits where a request costs more than a read: adding a member
+      # can send a Cognito invitation email, and starting an upload presigns up
+      # to 320 URLs.
+      RouteSettings:
+        "POST /projects/{projectId}/members":
+          ThrottlingRateLimit: 1
+          ThrottlingBurstLimit: 5
+        "POST /projects/{projectId}/files/{fileId}/uploads":
+          ThrottlingRateLimit: 2
+          ThrottlingBurstLimit: 10
+        # Each comment can email up to 10 mentioned members.
+        "POST /projects/{projectId}/files/{fileId}/comments":
+          ThrottlingRateLimit: 2
+          ThrottlingBurstLimit: 10
+      AccessLogSettings:
+        DestinationArn: !GetAtt ApiAccessLogGroup.Arn
+        Format: >-
+          {"requestId":"$context.requestId","ip":"$context.identity.sourceIp",
+          "requestTime":"$context.requestTime","routeKey":"$context.routeKey",
+          "status":"$context.status","latency":"$context.responseLatency",
+          "integrationError":"$context.integrationErrorMessage",
+          "authorizerError":"$context.authorizer.error"}
+
+  # -- API Lambda --------------------------------------------------------
+  ApiFunctionLogGroup:
+    Type: AWS::Logs::LogGroup
+    Properties:
+      LogGroupName: !Sub "/aws/lambda/tracks-${Environment}-api"
+      RetentionInDays: 30
+
+  ApiFunctionRole:
+    Type: AWS::IAM::Role
+    Properties:
+      RoleName: !Sub "FilesApiExecutionRole-${Environment}"
+      AssumeRolePolicyDocument:
+        Version: "2012-10-17"
+        Statement:
+          - Effect: Allow
+            Principal:
+              Service: lambda.amazonaws.com
+            Action: sts:AssumeRole
+      Policies:
+        - PolicyName: logs
+          PolicyDocument:
+            Version: "2012-10-17"
+            Statement:
+              - Effect: Allow
+                Action:
+                  - logs:CreateLogStream
+                  - logs:PutLogEvents
+                Resource: !Sub "${ApiFunctionLogGroup.Arn}"
+        - PolicyName: table
+          PolicyDocument:
+            Version: "2012-10-17"
+            Statement:
+              - Effect: Allow
+                Action:
+                  - dynamodb:GetItem
+                  - dynamodb:BatchGetItem
+                  - dynamodb:Query
+                  - dynamodb:PutItem
+                  - dynamodb:UpdateItem
+                  - dynamodb:DeleteItem
+                  - dynamodb:BatchWriteItem  # deleting files and projects
+                  - dynamodb:ConditionCheckItem
+                Resource:
+                  - !Ref TableArn
+                  - !Sub "${TableArn}/index/GSI1"
+        # Multipart uploads of originals. PutObject also covers the
+        # presigned UploadPart URLs and CompleteMultipartUpload.
+        - PolicyName: media-uploads
+          PolicyDocument:
+            Version: "2012-10-17"
+            Statement:
+              - Effect: Allow
+                Action:
+                  - s3:PutObject
+                  - s3:AbortMultipartUpload
+                Resource: !Sub "${MediaBucketArn}/originals/*"
+        # Deleting a file or project removes its originals and previews.
+        - PolicyName: media-deletes
+          PolicyDocument:
+            Version: "2012-10-17"
+            Statement:
+              - Effect: Allow
+                Action: s3:DeleteObject
+                Resource:
+                  - !Sub "${MediaBucketArn}/originals/*"
+                  - !Sub "${MediaBucketArn}/previews/*"
+              - Effect: Allow
+                Action: s3:ListBucket
+                Resource: !Ref MediaBucketArn
+                Condition:
+                  StringLike:
+                    s3:prefix:
+                      - originals/*
+                      - previews/*
+        # Mention emails, from the 15-email identity only.
+        - PolicyName: mention-email
+          PolicyDocument:
+            Version: "2012-10-17"
+            Statement:
+              - Effect: Allow
+                Action: ses:SendEmail
+                Resource: !Ref EmailIdentityArn
+        # Adding members by email: look them up, or invite them.
+        - PolicyName: user-directory
+          PolicyDocument:
+            Version: "2012-10-17"
+            Statement:
+              - Effect: Allow
+                Action:
+                  - cognito-idp:AdminGetUser
+                  - cognito-idp:AdminCreateUser
+                Resource: !Sub "arn:${AWS::Partition}:cognito-idp:${AWS::Region}:${AWS::AccountId}:userpool/${CognitoUserPoolId}"
+        # The CloudFront URL-signing private key (SecureString, aws/ssm key).
+        - PolicyName: url-signing-key
+          PolicyDocument:
+            Version: "2012-10-17"
+            Statement:
+              - Effect: Allow
+                Action: ssm:GetParameter
+                Resource: !Sub "arn:${AWS::Partition}:ssm:${AWS::Region}:${AWS::AccountId}:parameter/tracks/${Environment}/cloudfront/signing-private-key"
+
+  ApiFunction:
+    Type: AWS::Lambda::Function
+    Properties:
+      FunctionName: !Sub "tracks-${Environment}-api"
+      Description: Tracks API (routes in services/shared/src/routes.ts).
+      Runtime: nodejs24.x
+      Architectures: [arm64]
+      Handler: index.handler
+      Code: ../../dist/api
+      MemorySize: 512
+      # Completing a multi-GB multipart upload can take several seconds;
+      # API Gateway's own limit is 30s.
+      Timeout: 29
+      Role: !GetAtt ApiFunctionRole.Arn
+      LoggingConfig:
+        LogGroup: !Ref ApiFunctionLogGroup
+      Environment:
+        Variables:
+          TABLE_NAME: !Ref TableName
+          MEDIA_BUCKET: !Ref MediaBucketName
+          USER_POOL_ID: !Ref CognitoUserPoolId
+          MAIL_FROM: !Sub "Tracks <no-reply@${MailDomain}>"
+          MAIL_REPLY_TO: !Ref ReplyToAddress
+          SITE_HOST: !Ref SiteHost
+          MEDIA_HOST: !Ref MediaHost
+          CF_KEY_PAIR_ID: !Ref CloudFrontKeyPairId
+          CF_SIGNING_KEY_PARAM: !Sub "/tracks/${Environment}/cloudfront/signing-private-key"
+          NODE_OPTIONS: --enable-source-maps
+
+  ApiIntegration:
+    Type: AWS::ApiGatewayV2::Integration
+    Properties:
+      ApiId: !Ref HttpApi
+      IntegrationType: AWS_PROXY
+      IntegrationUri: !GetAtt ApiFunction.Arn
+      PayloadFormatVersion: "2.0"
+      TimeoutInMillis: 10000
+
+  ApiInvokePermission:
+    Type: AWS::Lambda::Permission
+    Properties:
+      FunctionName: !Ref ApiFunction
+      Action: lambda:InvokeFunction
+      Principal: apigateway.amazonaws.com
+      SourceArn: !Sub "arn:${AWS::Partition}:execute-api:${AWS::Region}:${AWS::AccountId}:${HttpApi}/*/*"
+
+  # -- Routes (keep in sync with services/shared/src/routes.ts) ----------
+  RouteGetMe:
+    Type: AWS::ApiGatewayV2::Route
+    Properties:
+      ApiId: !Ref HttpApi
+      RouteKey: "GET /me"
+      AuthorizationType: JWT
+      AuthorizerId: !Ref JwtAuthorizer
+      Target: !Sub "integrations/${ApiIntegration}"
+
+  RouteListMyProjects:
+    Type: AWS::ApiGatewayV2::Route
+    Properties:
+      ApiId: !Ref HttpApi
+      RouteKey: "GET /me/projects"
+      AuthorizationType: JWT
+      AuthorizerId: !Ref JwtAuthorizer
+      Target: !Sub "integrations/${ApiIntegration}"
+
+  RouteListAllProjects:
+    Type: AWS::ApiGatewayV2::Route
+    Properties:
+      ApiId: !Ref HttpApi
+      RouteKey: "GET /admin/projects"
+      AuthorizationType: JWT
+      AuthorizerId: !Ref JwtAuthorizer
+      Target: !Sub "integrations/${ApiIntegration}"
+
+  RouteCreateProject:
+    Type: AWS::ApiGatewayV2::Route
+    Properties:
+      ApiId: !Ref HttpApi
+      RouteKey: "POST /projects"
+      AuthorizationType: JWT
+      AuthorizerId: !Ref JwtAuthorizer
+      Target: !Sub "integrations/${ApiIntegration}"
+
+  RouteGetProject:
+    Type: AWS::ApiGatewayV2::Route
+    Properties:
+      ApiId: !Ref HttpApi
+      RouteKey: "GET /projects/{projectId}"
+      AuthorizationType: JWT
+      AuthorizerId: !Ref JwtAuthorizer
+      Target: !Sub "integrations/${ApiIntegration}"
+
+  RouteCreateFile:
+    Type: AWS::ApiGatewayV2::Route
+    Properties:
+      ApiId: !Ref HttpApi
+      RouteKey: "POST /projects/{projectId}/files"
+      AuthorizationType: JWT
+      AuthorizerId: !Ref JwtAuthorizer
+      Target: !Sub "integrations/${ApiIntegration}"
+
+  RouteGetFile:
+    Type: AWS::ApiGatewayV2::Route
+    Properties:
+      ApiId: !Ref HttpApi
+      RouteKey: "GET /projects/{projectId}/files/{fileId}"
+      AuthorizationType: JWT
+      AuthorizerId: !Ref JwtAuthorizer
+      Target: !Sub "integrations/${ApiIntegration}"
+
+  RouteStartUpload:
+    Type: AWS::ApiGatewayV2::Route
+    Properties:
+      ApiId: !Ref HttpApi
+      RouteKey: "POST /projects/{projectId}/files/{fileId}/uploads"
+      AuthorizationType: JWT
+      AuthorizerId: !Ref JwtAuthorizer
+      Target: !Sub "integrations/${ApiIntegration}"
+
+  RouteRefreshUploadParts:
+    Type: AWS::ApiGatewayV2::Route
+    Properties:
+      ApiId: !Ref HttpApi
+      RouteKey: "POST /projects/{projectId}/files/{fileId}/uploads/{uploadId}/parts"
+      AuthorizationType: JWT
+      AuthorizerId: !Ref JwtAuthorizer
+      Target: !Sub "integrations/${ApiIntegration}"
+
+  RouteCompleteUpload:
+    Type: AWS::ApiGatewayV2::Route
+    Properties:
+      ApiId: !Ref HttpApi
+      RouteKey: "POST /projects/{projectId}/files/{fileId}/uploads/{uploadId}/complete"
+      AuthorizationType: JWT
+      AuthorizerId: !Ref JwtAuthorizer
+      Target: !Sub "integrations/${ApiIntegration}"
+
+  RouteAbortUpload:
+    Type: AWS::ApiGatewayV2::Route
+    Properties:
+      ApiId: !Ref HttpApi
+      RouteKey: "DELETE /projects/{projectId}/files/{fileId}/uploads/{uploadId}"
+      AuthorizationType: JWT
+      AuthorizerId: !Ref JwtAuthorizer
+      Target: !Sub "integrations/${ApiIntegration}"
+
+  RouteStreamVersion:
+    Type: AWS::ApiGatewayV2::Route
+    Properties:
+      ApiId: !Ref HttpApi
+      RouteKey: "GET /projects/{projectId}/files/{fileId}/versions/{versionNo}/stream"
+      AuthorizationType: JWT
+      AuthorizerId: !Ref JwtAuthorizer
+      Target: !Sub "integrations/${ApiIntegration}"
+
+  RouteDownloadVersion:
+    Type: AWS::ApiGatewayV2::Route
+    Properties:
+      ApiId: !Ref HttpApi
+      RouteKey: "GET /projects/{projectId}/files/{fileId}/versions/{versionNo}/download"
+      AuthorizationType: JWT
+      AuthorizerId: !Ref JwtAuthorizer
+      Target: !Sub "integrations/${ApiIntegration}"
+
+  RouteRenameProject:
+    Type: AWS::ApiGatewayV2::Route
+    Properties:
+      ApiId: !Ref HttpApi
+      RouteKey: "PATCH /projects/{projectId}"
+      AuthorizationType: JWT
+      AuthorizerId: !Ref JwtAuthorizer
+      Target: !Sub "integrations/${ApiIntegration}"
+
+  RouteDeleteProject:
+    Type: AWS::ApiGatewayV2::Route
+    Properties:
+      ApiId: !Ref HttpApi
+      RouteKey: "DELETE /projects/{projectId}"
+      AuthorizationType: JWT
+      AuthorizerId: !Ref JwtAuthorizer
+      Target: !Sub "integrations/${ApiIntegration}"
+
+  RouteAddMember:
+    Type: AWS::ApiGatewayV2::Route
+    Properties:
+      ApiId: !Ref HttpApi
+      RouteKey: "POST /projects/{projectId}/members"
+      AuthorizationType: JWT
+      AuthorizerId: !Ref JwtAuthorizer
+      Target: !Sub "integrations/${ApiIntegration}"
+
+  RouteUpdateMember:
+    Type: AWS::ApiGatewayV2::Route
+    Properties:
+      ApiId: !Ref HttpApi
+      RouteKey: "PATCH /projects/{projectId}/members/{userSub}"
+      AuthorizationType: JWT
+      AuthorizerId: !Ref JwtAuthorizer
+      Target: !Sub "integrations/${ApiIntegration}"
+
+  RouteRemoveMember:
+    Type: AWS::ApiGatewayV2::Route
+    Properties:
+      ApiId: !Ref HttpApi
+      RouteKey: "DELETE /projects/{projectId}/members/{userSub}"
+      AuthorizationType: JWT
+      AuthorizerId: !Ref JwtAuthorizer
+      Target: !Sub "integrations/${ApiIntegration}"
+
+  RouteDeleteFile:
+    Type: AWS::ApiGatewayV2::Route
+    Properties:
+      ApiId: !Ref HttpApi
+      RouteKey: "DELETE /projects/{projectId}/files/{fileId}"
+      AuthorizationType: JWT
+      AuthorizerId: !Ref JwtAuthorizer
+      Target: !Sub "integrations/${ApiIntegration}"
+
+  RouteGetTree:
+    Type: AWS::ApiGatewayV2::Route
+    Properties:
+      ApiId: !Ref HttpApi
+      RouteKey: "GET /projects/{projectId}/tree"
+      AuthorizationType: JWT
+      AuthorizerId: !Ref JwtAuthorizer
+      Target: !Sub "integrations/${ApiIntegration}"
+
+  RouteCreateFolder:
+    Type: AWS::ApiGatewayV2::Route
+    Properties:
+      ApiId: !Ref HttpApi
+      RouteKey: "POST /projects/{projectId}/folders"
+      AuthorizationType: JWT
+      AuthorizerId: !Ref JwtAuthorizer
+      Target: !Sub "integrations/${ApiIntegration}"
+
+  RouteUpdateFolder:
+    Type: AWS::ApiGatewayV2::Route
+    Properties:
+      ApiId: !Ref HttpApi
+      RouteKey: "PATCH /projects/{projectId}/folders/{folderId}"
+      AuthorizationType: JWT
+      AuthorizerId: !Ref JwtAuthorizer
+      Target: !Sub "integrations/${ApiIntegration}"
+
+  RouteDeleteFolder:
+    Type: AWS::ApiGatewayV2::Route
+    Properties:
+      ApiId: !Ref HttpApi
+      RouteKey: "DELETE /projects/{projectId}/folders/{folderId}"
+      AuthorizationType: JWT
+      AuthorizerId: !Ref JwtAuthorizer
+      Target: !Sub "integrations/${ApiIntegration}"
+
+  RouteUpdateFile:
+    Type: AWS::ApiGatewayV2::Route
+    Properties:
+      ApiId: !Ref HttpApi
+      RouteKey: "PATCH /projects/{projectId}/files/{fileId}"
+      AuthorizationType: JWT
+      AuthorizerId: !Ref JwtAuthorizer
+      Target: !Sub "integrations/${ApiIntegration}"
+
+  RouteMoveItems:
+    Type: AWS::ApiGatewayV2::Route
+    Properties:
+      ApiId: !Ref HttpApi
+      RouteKey: "POST /projects/{projectId}/move"
+      AuthorizationType: JWT
+      AuthorizerId: !Ref JwtAuthorizer
+      Target: !Sub "integrations/${ApiIntegration}"
+
+  RouteListComments:
+    Type: AWS::ApiGatewayV2::Route
+    Properties:
+      ApiId: !Ref HttpApi
+      RouteKey: "GET /projects/{projectId}/files/{fileId}/comments"
+      AuthorizationType: JWT
+      AuthorizerId: !Ref JwtAuthorizer
+      Target: !Sub "integrations/${ApiIntegration}"
+
+  RouteCreateComment:
+    Type: AWS::ApiGatewayV2::Route
+    Properties:
+      ApiId: !Ref HttpApi
+      RouteKey: "POST /projects/{projectId}/files/{fileId}/comments"
+      AuthorizationType: JWT
+      AuthorizerId: !Ref JwtAuthorizer
+      Target: !Sub "integrations/${ApiIntegration}"
+
+  RouteUpdateComment:
+    Type: AWS::ApiGatewayV2::Route
+    Properties:
+      ApiId: !Ref HttpApi
+      RouteKey: "PATCH /projects/{projectId}/files/{fileId}/comments/{commentId}"
+      AuthorizationType: JWT
+      AuthorizerId: !Ref JwtAuthorizer
+      Target: !Sub "integrations/${ApiIntegration}"
+
+  RouteDeleteComment:
+    Type: AWS::ApiGatewayV2::Route
+    Properties:
+      ApiId: !Ref HttpApi
+      RouteKey: "DELETE /projects/{projectId}/files/{fileId}/comments/{commentId}"
+      AuthorizationType: JWT
+      AuthorizerId: !Ref JwtAuthorizer
+      Target: !Sub "integrations/${ApiIntegration}"
+
+  # -- Custom domain -----------------------------------------------------
+  ApiDomain:
+    Type: AWS::ApiGatewayV2::DomainName
+    Properties:
+      DomainName: !Ref ApiHost
+      DomainNameConfigurations:
+        - CertificateArn: !Ref CertificateArn
+          EndpointType: REGIONAL
+          SecurityPolicy: TLS_1_2
+
+  ApiMapping:
+    Type: AWS::ApiGatewayV2::ApiMapping
+    DependsOn: HttpApiStage
+    Properties:
+      ApiId: !Ref HttpApi
+      DomainName: !Ref ApiDomain
+      Stage: $default
+
+  ApiRecordIPv4:
+    Type: AWS::Route53::RecordSet
+    Properties:
+      HostedZoneId: !Ref HostedZoneId
+      Name: !Ref ApiHost
+      Type: A
+      AliasTarget:
+        DNSName: !GetAtt ApiDomain.RegionalDomainName
+        HostedZoneId: !GetAtt ApiDomain.RegionalHostedZoneId
+        EvaluateTargetHealth: false
+
+  ApiRecordIPv6:
+    Type: AWS::Route53::RecordSet
+    Properties:
+      HostedZoneId: !Ref HostedZoneId
+      Name: !Ref ApiHost
+      Type: AAAA
+      AliasTarget:
+        DNSName: !GetAtt ApiDomain.RegionalDomainName
+        HostedZoneId: !GetAtt ApiDomain.RegionalHostedZoneId
+        EvaluateTargetHealth: false
+
+  # -- SSM handles -------------------------------------------------------
+  SsmApiBaseUrl:
+    Type: AWS::SSM::Parameter
+    Properties:
+      Name: !Sub "/tracks/${Environment}/api/base-url"
+      Type: String
+      Value: !Sub "https://${ApiHost}"
+      Description: API base URL, baked into the SPA build.
+
+  SsmHttpApiId:
+    Type: AWS::SSM::Parameter
+    Properties:
+      Name: !Sub "/tracks/${Environment}/api/http-api-id"
+      Type: String
+      Value: !Ref HttpApi
+      Description: HTTP API id, for the 5xx alarm in 60-observability.
+
+  SsmApiFunctionName:
+    Type: AWS::SSM::Parameter
+    Properties:
+      Name: !Sub "/tracks/${Environment}/lambda/api-function-name"
+      Type: String
+      Value: !Ref ApiFunction
+      Description: API Lambda name, for direct invoke smoke tests.
+
+Outputs:
+  ApiBaseUrl:
+    Value: !Sub "https://${ApiHost}"
+  ApiFunctionName:
+    Value: !Ref ApiFunction

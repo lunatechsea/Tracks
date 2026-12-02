@@ -1,0 +1,12 @@
+{
+  "name": "@tracks/importer",
+  "version": "0.0.0",
+  "private": true,
+  "type": "module",
+  "dependencies": {
+    "@aws-sdk/client-cognito-identity-provider": "3.1182.0",
+    "@aws-sdk/client-lambda": "3.1182.0",
+    "@aws-sdk/client-ssm": "3.1182.0",
+    "@tracks/shared": "*"
+  }
+}

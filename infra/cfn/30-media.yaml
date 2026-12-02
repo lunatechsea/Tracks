@@ -1,0 +1,363 @@
+AWSTemplateFormatVersion: "2010-09-09"
+Description: "Tracks - media: private bucket, processing queue, signed-URL CloudFront distribution and DNS."
+
+# Every CloudFront request needs a URL signed with the key group below; the
+# API Lambda signs them with the private key in SSM. The cache key includes
+# `response-content-disposition`, so download (attachment) and stream (inline)
+# URLs are cached separately. The SPA PUTs multipart parts straight to the
+# bucket with presigned URLs, and fetch()es previews through CloudFront.
+
+Parameters:
+  Environment:
+    Type: String
+    AllowedValues: [nonprod, prod]
+    Description: Target environment.
+
+  CorsAllowedOrigins:
+    Type: CommaDelimitedList
+    Description: SPA origins allowed to PUT parts and fetch media, e.g. https://tracks.example.com,http://localhost:3008.
+
+  MediaHost:
+    Type: String
+    Description: Public media host, e.g. media.tracks.example.com.
+
+  HostedZoneId:
+    Type: AWS::Route53::HostedZone::Id
+    Description: Route 53 hosted zone ID for example.com.
+
+  CertificateArn:
+    Type: AWS::SSM::Parameter::Value<String>
+    Description: SSM key holding the 05-certificate ARN (/tracks/<env>/acm/certificate-arn).
+
+  SigningPublicKey:
+    Type: AWS::SSM::Parameter::Value<String>
+    Description: SSM key holding the URL-signing public key PEM, written by generate-cf-signing-key.sh.
+
+Resources:
+  MediaBucket:
+    Type: AWS::S3::Bucket
+    DeletionPolicy: Retain
+    UpdateReplacePolicy: Retain
+    # S3 checks it may send to the queue when the notification is saved.
+    DependsOn: ProcessingQueuePolicy
+    Properties:
+      BucketName: !Sub "tracks-${Environment}-media-${AWS::AccountId}"
+      PublicAccessBlockConfiguration:
+        BlockPublicAcls: true
+        BlockPublicPolicy: true
+        IgnorePublicAcls: true
+        RestrictPublicBuckets: true
+      OwnershipControls:
+        Rules:
+          - ObjectOwnership: BucketOwnerEnforced
+      BucketEncryption:
+        ServerSideEncryptionConfiguration:
+          - ServerSideEncryptionByDefault:
+              SSEAlgorithm: AES256
+      LifecycleConfiguration:
+        Rules:
+          - Id: AbortIncompleteUploads
+            Status: Enabled
+            AbortIncompleteMultipartUpload:
+              DaysAfterInitiation: 1
+          - Id: OriginalsToInfrequentAccess
+            Status: Enabled
+            Prefix: originals/
+            Transitions:
+              - StorageClass: STANDARD_IA
+                TransitionInDays: 30
+      NotificationConfiguration:
+        QueueConfigurations:
+          - Event: "s3:ObjectCreated:*"
+            Queue: !GetAtt ProcessingQueue.Arn
+            Filter:
+              S3Key:
+                Rules:
+                  - Name: prefix
+                    Value: originals/
+      CorsConfiguration:
+        CorsRules:
+          - Id: MultipartPartUploads
+            AllowedMethods: [PUT]
+            AllowedOrigins: !Ref CorsAllowedOrigins
+            AllowedHeaders: ["*"]
+            ExposedHeaders: [ETag]
+            MaxAge: 3000
+
+  # -- Processing queue --------------------------------------------------
+  ProcessingDeadLetterQueue:
+    Type: AWS::SQS::Queue
+    Properties:
+      QueueName: !Sub "tracks-${Environment}-processing-dlq"
+      MessageRetentionPeriod: 1209600  # 14 days
+      SqsManagedSseEnabled: true
+
+  ProcessingQueue:
+    Type: AWS::SQS::Queue
+    Properties:
+      QueueName: !Sub "tracks-${Environment}-processing"
+      # At least 6x the processor's 10-minute timeout (AWS guidance for
+      # Lambda event sources), so a slow job isn't handed out twice.
+      VisibilityTimeout: 3600
+      MessageRetentionPeriod: 345600  # 4 days
+      SqsManagedSseEnabled: true
+      RedrivePolicy:
+        deadLetterTargetArn: !GetAtt ProcessingDeadLetterQueue.Arn
+        maxReceiveCount: 3
+
+  # The bucket ARN is built from its name, not !GetAtt, to avoid a
+  # bucket <-> queue-policy dependency cycle.
+  ProcessingQueuePolicy:
+    Type: AWS::SQS::QueuePolicy
+    Properties:
+      Queues:
+        - !Ref ProcessingQueue
+      PolicyDocument:
+        Version: "2012-10-17"
+        Statement:
+          - Sid: AllowMediaBucketEvents
+            Effect: Allow
+            Principal:
+              Service: s3.amazonaws.com
+            Action: sqs:SendMessage
+            Resource: !GetAtt ProcessingQueue.Arn
+            Condition:
+              ArnEquals:
+                aws:SourceArn: !Sub "arn:${AWS::Partition}:s3:::tracks-${Environment}-media-${AWS::AccountId}"
+              StringEquals:
+                aws:SourceAccount: !Ref AWS::AccountId
+
+  # Refuse plain-HTTP requests, including to presigned URLs.
+  MediaBucketPolicy:
+    Type: AWS::S3::BucketPolicy
+    Properties:
+      Bucket: !Ref MediaBucket
+      PolicyDocument:
+        Version: "2012-10-17"
+        Statement:
+          - Sid: DenyInsecureTransport
+            Effect: Deny
+            Principal: "*"
+            Action: "s3:*"
+            Resource:
+              - !GetAtt MediaBucket.Arn
+              - !Sub "${MediaBucket.Arn}/*"
+            Condition:
+              Bool:
+                aws:SecureTransport: "false"
+          - Sid: AllowMediaDistributionRead
+            Effect: Allow
+            Principal:
+              Service: cloudfront.amazonaws.com
+            Action: s3:GetObject
+            Resource: !Sub "${MediaBucket.Arn}/*"
+            Condition:
+              StringEquals:
+                AWS:SourceArn: !Sub "arn:${AWS::Partition}:cloudfront::${AWS::AccountId}:distribution/${MediaDistribution}"
+
+  # -- Media CloudFront --------------------------------------------------
+  MediaOriginAccessControl:
+    Type: AWS::CloudFront::OriginAccessControl
+    Properties:
+      OriginAccessControlConfig:
+        Name: !Sub "tracks-${Environment}-media-oac"
+        OriginAccessControlOriginType: s3
+        SigningBehavior: always
+        SigningProtocol: sigv4
+
+  # CloudFront public keys can't be edited. To rotate, run
+  # generate-cf-signing-key.sh --force and bump the "-1" suffix below.
+  UrlSigningPublicKey:
+    Type: AWS::CloudFront::PublicKey
+    Properties:
+      PublicKeyConfig:
+        Name: !Sub "tracks-${Environment}-media-signing-1"
+        CallerReference: !Sub "tracks-${Environment}-media-signing-1"
+        EncodedKey: !Ref SigningPublicKey
+        Comment: Signs Tracks media URLs; private key in SSM.
+
+  UrlSigningKeyGroup:
+    Type: AWS::CloudFront::KeyGroup
+    Properties:
+      KeyGroupConfig:
+        Name: !Sub "tracks-${Environment}-media"
+        Items:
+          - !Ref UrlSigningPublicKey
+        Comment: Trusted signers for the Tracks media distribution.
+
+  MediaCachePolicy:
+    Type: AWS::CloudFront::CachePolicy
+    Properties:
+      CachePolicyConfig:
+        Name: !Sub "tracks-${Environment}-media"
+        Comment: Media objects never change in place; download URLs differ by response-content-disposition.
+        DefaultTTL: 86400
+        MaxTTL: 31536000
+        MinTTL: 0
+        ParametersInCacheKeyAndForwardedToOrigin:
+          EnableAcceptEncodingGzip: false
+          EnableAcceptEncodingBrotli: false
+          CookiesConfig:
+            CookieBehavior: none
+          HeadersConfig:
+            HeaderBehavior: none
+          QueryStringsConfig:
+            QueryStringBehavior: whitelist
+            QueryStrings:
+              - response-content-disposition
+
+  MediaCorsPolicy:
+    Type: AWS::CloudFront::ResponseHeadersPolicy
+    Properties:
+      ResponseHeadersPolicyConfig:
+        Name: !Sub "tracks-${Environment}-media-cors"
+        Comment: Lets the SPA fetch() previews for the waveform.
+        CorsConfig:
+          AccessControlAllowCredentials: false
+          AccessControlAllowHeaders:
+            Items: ["*"]
+          AccessControlAllowMethods:
+            Items: [GET, HEAD, OPTIONS]
+          AccessControlAllowOrigins:
+            Items: !Ref CorsAllowedOrigins
+          AccessControlExposeHeaders:
+            Items: [Content-Length, Content-Range, Accept-Ranges]
+          AccessControlMaxAgeSec: 3000
+          OriginOverride: true
+        SecurityHeadersConfig:
+          StrictTransportSecurity:
+            AccessControlMaxAgeSec: 63072000
+            IncludeSubdomains: true
+            Override: true
+          ContentTypeOptions:
+            Override: true
+
+  MediaDistribution:
+    Type: AWS::CloudFront::Distribution
+    Properties:
+      DistributionConfig:
+        Enabled: true
+        HttpVersion: http2and3
+        IPV6Enabled: true
+        Comment: !Sub "Tracks ${Environment} media"
+        PriceClass: PriceClass_100
+        Aliases: [!Ref MediaHost]
+        ViewerCertificate:
+          AcmCertificateArn: !Ref CertificateArn
+          MinimumProtocolVersion: TLSv1.2_2021
+          SslSupportMethod: sni-only
+        Origins:
+          - Id: media-bucket
+            DomainName: !GetAtt MediaBucket.RegionalDomainName
+            OriginAccessControlId: !Ref MediaOriginAccessControl
+            S3OriginConfig:
+              OriginAccessIdentity: ""
+        DefaultCacheBehavior:
+          TargetOriginId: media-bucket
+          ViewerProtocolPolicy: https-only
+          AllowedMethods: [GET, HEAD, OPTIONS]
+          CachedMethods: [GET, HEAD]
+          Compress: false
+          CachePolicyId: !Ref MediaCachePolicy
+          ResponseHeadersPolicyId: !Ref MediaCorsPolicy
+          TrustedKeyGroups:
+            - !Ref UrlSigningKeyGroup
+
+  MediaDnsA:
+    Type: AWS::Route53::RecordSet
+    Properties:
+      HostedZoneId: !Ref HostedZoneId
+      Name: !Ref MediaHost
+      Type: A
+      AliasTarget:
+        DNSName: !GetAtt MediaDistribution.DomainName
+        HostedZoneId: Z2FDTNDATAQYW2  # CloudFront's fixed alias zone
+        EvaluateTargetHealth: false
+
+  MediaDnsAAAA:
+    Type: AWS::Route53::RecordSet
+    Properties:
+      HostedZoneId: !Ref HostedZoneId
+      Name: !Ref MediaHost
+      Type: AAAA
+      AliasTarget:
+        DNSName: !GetAtt MediaDistribution.DomainName
+        HostedZoneId: Z2FDTNDATAQYW2
+        EvaluateTargetHealth: false
+
+  # -- SSM handles -------------------------------------------------------
+  SsmMediaBucket:
+    Type: AWS::SSM::Parameter
+    Properties:
+      Name: !Sub "/tracks/${Environment}/buckets/media"
+      Type: String
+      Value: !Ref MediaBucket
+      Description: Media bucket name (API Lambda, processor).
+
+  SsmMediaBucketArn:
+    Type: AWS::SSM::Parameter
+    Properties:
+      Name: !Sub "/tracks/${Environment}/buckets/media-arn"
+      Type: String
+      Value: !GetAtt MediaBucket.Arn
+      Description: Media bucket ARN, for IAM scoping.
+
+  SsmUploadOrigin:
+    Type: AWS::SSM::Parameter
+    Properties:
+      Name: !Sub "/tracks/${Environment}/media/upload-origin"
+      Type: String
+      Value: !Sub "https://${MediaBucket.RegionalDomainName}"
+      Description: Origin of presigned part-upload URLs; the SPA CSP allows it in connect-src.
+
+  SsmMediaHost:
+    Type: AWS::SSM::Parameter
+    Properties:
+      Name: !Sub "/tracks/${Environment}/media/host"
+      Type: String
+      Value: !Ref MediaHost
+      Description: Media distribution host; the API signs URLs for it.
+
+  SsmKeyPairId:
+    Type: AWS::SSM::Parameter
+    Properties:
+      Name: !Sub "/tracks/${Environment}/cloudfront/key-pair-id"
+      Type: String
+      Value: !Ref UrlSigningPublicKey
+      Description: CloudFront public key id the API puts in signed URLs (Key-Pair-Id).
+
+  SsmMediaDistributionId:
+    Type: AWS::SSM::Parameter
+    Properties:
+      Name: !Sub "/tracks/${Environment}/cloudfront/media-distribution-id"
+      Type: String
+      Value: !Ref MediaDistribution
+      Description: Media CloudFront distribution id.
+
+  SsmProcessingQueueArn:
+    Type: AWS::SSM::Parameter
+    Properties:
+      Name: !Sub "/tracks/${Environment}/media/processing-queue-arn"
+      Type: String
+      Value: !GetAtt ProcessingQueue.Arn
+      Description: Processing queue ARN (35-processor event source).
+
+  SsmProcessingQueueUrl:
+    Type: AWS::SSM::Parameter
+    Properties:
+      Name: !Sub "/tracks/${Environment}/media/processing-queue-url"
+      Type: String
+      Value: !Ref ProcessingQueue
+      Description: Processing queue URL (requeue-unprocessed.sh).
+
+  SsmProcessingDlqArn:
+    Type: AWS::SSM::Parameter
+    Properties:
+      Name: !Sub "/tracks/${Environment}/media/processing-dlq-arn"
+      Type: String
+      Value: !GetAtt ProcessingDeadLetterQueue.Arn
+      Description: Processing dead-letter queue ARN (alarms in 60-observability).
+
+Outputs:
+  MediaBucketName:
+    Value: !Ref MediaBucket

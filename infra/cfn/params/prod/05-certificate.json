@@ -1,0 +1,11 @@
+{
+  "Parameters": {
+    "Environment": "prod",
+    "AppHost": "tracks.example.com",
+    "HostedZoneId": "Z0123456789EXAMPLE"
+  },
+  "Tags": {
+    "Environment": "prod",
+    "Owner": "admin@example.com"
+  }
+}

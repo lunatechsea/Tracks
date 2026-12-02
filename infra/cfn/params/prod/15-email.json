@@ -1,0 +1,12 @@
+{
+  "Parameters": {
+    "Environment": "prod",
+    "MailDomain": "example.com",
+    "MailFromDomain": "mail.example.com",
+    "HostedZoneId": "Z0123456789EXAMPLE"
+  },
+  "Tags": {
+    "Environment": "prod",
+    "Owner": "admin@example.com"
+  }
+}

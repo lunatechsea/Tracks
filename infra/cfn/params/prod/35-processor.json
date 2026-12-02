@@ -1,0 +1,14 @@
+{
+  "Parameters": {
+    "Environment": "prod",
+    "TableName": "/tracks/prod/data/table-name",
+    "TableArn": "/tracks/prod/data/table-arn",
+    "MediaBucketName": "/tracks/prod/buckets/media",
+    "MediaBucketArn": "/tracks/prod/buckets/media-arn",
+    "ProcessingQueueArn": "/tracks/prod/media/processing-queue-arn"
+  },
+  "Tags": {
+    "Environment": "prod",
+    "Owner": "admin@example.com"
+  }
+}

@@ -1,0 +1,13 @@
+# Shared tag set for every Tracks stack.
+#
+# Not a CloudFormation template. infra/scripts/deploy.sh reads the flat
+# `tags:` map below and passes it as stack-level tags, which CloudFormation
+# propagates to every taggable resource. Per-environment tags (Environment,
+# Owner) come from infra/cfn/params/<env>/<stack>.json.
+#
+# Activate `Project` as a cost allocation tag in Billing so the budget in
+# 60-observability can filter on it.
+
+tags:
+  Project: tracks
+  ManagedBy: cloudformation

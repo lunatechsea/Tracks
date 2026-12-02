@@ -1,0 +1,14 @@
+{
+  "Parameters": {
+    "Environment": "prod",
+    "CorsAllowedOrigins": "https://tracks.example.com,http://localhost:3008",
+    "MediaHost": "media.tracks.example.com",
+    "HostedZoneId": "Z0123456789EXAMPLE",
+    "CertificateArn": "/tracks/prod/acm/certificate-arn",
+    "SigningPublicKey": "/tracks/prod/cloudfront/signing-public-key"
+  },
+  "Tags": {
+    "Environment": "prod",
+    "Owner": "admin@example.com"
+  }
+}

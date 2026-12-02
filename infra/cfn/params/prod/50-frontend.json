@@ -1,0 +1,16 @@
+{
+  "Parameters": {
+    "Environment": "prod",
+    "SiteHost": "tracks.example.com",
+    "ApiHost": "api.tracks.example.com",
+    "MediaHost": "media.tracks.example.com",
+    "HostedZoneId": "Z0123456789EXAMPLE",
+    "CertificateArn": "/tracks/prod/acm/certificate-arn",
+    "SiteBucketName": "/tracks/prod/buckets/site",
+    "UploadOrigin": "/tracks/prod/media/upload-origin"
+  },
+  "Tags": {
+    "Environment": "prod",
+    "Owner": "admin@example.com"
+  }
+}

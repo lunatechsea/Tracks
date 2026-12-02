@@ -1,0 +1,9 @@
+{
+  "Parameters": {
+    "Environment": "prod"
+  },
+  "Tags": {
+    "Environment": "prod",
+    "Owner": "admin@example.com"
+  }
+}

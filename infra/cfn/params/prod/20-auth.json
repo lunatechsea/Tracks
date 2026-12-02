@@ -1,0 +1,13 @@
+{
+  "Parameters": {
+    "Environment": "prod",
+    "SiteHost": "tracks.example.com",
+    "ReplyToAddress": "hello@example.com",
+    "EmailIdentityArn": "/tracks/prod/email/identity-arn",
+    "MailDomain": "/tracks/prod/email/domain"
+  },
+  "Tags": {
+    "Environment": "prod",
+    "Owner": "admin@example.com"
+  }
+}
