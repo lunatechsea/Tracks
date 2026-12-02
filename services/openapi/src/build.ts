@@ -4,7 +4,7 @@
 //   node services/openapi/src/build.ts           writes services/openapi/openapi.json
 //   node services/openapi/src/build.ts --check   fails if the committed file is stale
 //
-// The monorepo vendors openapi.json into packages/tracks-api-contracts.
+// The frontend generates its API client from openapi.json.
 
 import { readFileSync, writeFileSync } from 'node:fs';
 import { fileURLToPath } from 'node:url';
