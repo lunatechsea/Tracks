@@ -1,7 +1,7 @@
 # Tracks
 
 Backend and infrastructure for Tracks, a private track-sharing app for small invite-only projects.
-The frontend is `apps/tracks` in a separate monorepo.
+The frontend, a static single-page app, is not part of this repo.
 
 - Agent rules: [AGENTS.md](AGENTS.md)
 
@@ -35,7 +35,17 @@ infra/scripts/deploy.sh prod 60-observability # alarms + budget; confirm the SNS
 
 A Terraform version of the same stacks is in [infra/terraform](infra/terraform/README.md).
 
-Then publish the SPA from the monorepo: `npm run deploy:tracks`.
+Then publish the frontend: upload its static build to the bucket named in
+`/tracks/prod/buckets/site` and invalidate the distribution in
+`/tracks/prod/cloudfront/site-distribution-id`:
+
+```bash
+aws s3 sync out/ "s3://$(aws ssm get-parameter --name /tracks/prod/buckets/site --query Parameter.Value --output text)" --delete
+aws cloudfront create-invalidation --paths '/*' --distribution-id "$(aws ssm get-parameter --name /tracks/prod/cloudfront/site-distribution-id --query Parameter.Value --output text)"
+```
+
+The frontend reads its config (API URL, Cognito pool and client IDs) from the `/tracks/prod/...`
+handles below.
 
 Invite a user (Cognito emails them a temporary password):
 
@@ -66,7 +76,7 @@ infra/scripts/import-takeout.sh prod ~/Downloads/boombox-takeout --project "My P
 
 Add `--into "From Boombox"` to put everything under one folder.
 
-After changing a route or schema in `services/shared`, run `npm run openapi`, commit `services/openapi/openapi.json`, then `npm run sync:tracks-api` in the monorepo.
+After changing a route or schema in `services/shared`, run `npm run openapi`, commit `services/openapi/openapi.json`, and regenerate the frontend's API client from it.
 
 | Stack | Creates | SSM handles |
 | --- | --- | --- |
