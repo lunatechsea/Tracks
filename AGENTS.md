@@ -1,8 +1,8 @@
 # AGENTS.md - agent operating contract for `tracks`
 
 This repo is the backend and infrastructure for Tracks, a private
-track-sharing app for small invite-only projects. The frontend lives in a separate
-monorepo at `apps/tracks`.
+track-sharing app for small invite-only projects. The frontend, a static single-page app, is
+not in this repo.
 
 ## Rules
 
@@ -25,7 +25,7 @@ monorepo at `apps/tracks`.
 
 ## Locked decisions
 
-- **Repos:** backend here, frontend in a separate monorepo at `apps/tracks`.
+- **Repos:** backend here; the frontend is a separate static SPA served from the 50-frontend stack.
 - **IaC:** CloudFormation, operator-run deploys, no hosted CI.
   `infra/terraform/` is an equivalent Terraform option for the same resources; use one or the
   other per environment, never both (they create resources with the same names).
