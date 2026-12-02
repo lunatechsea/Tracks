@@ -1,9 +1,9 @@
 AWSTemplateFormatVersion: "2010-09-09"
 Description: "Tracks - frontend: CloudFront + OAC + security headers + Route 53 for the SPA."
 
-# Serves the frontend monorepo's Next.js static export (apps/tracks) from the
-# 10-data site bucket. The monorepo's scripts/deploy.sh reads the SSM handles
-# below (plus 10-data's /buckets/site) to publish and invalidate.
+# Serves the frontend's static export from the 10-data site bucket. Its deploy
+# reads the SSM handles below (plus 10-data's /buckets/site) to publish and
+# invalidate.
 #
 # CSP connect-src includes the media bucket's S3 endpoint because the browser
 # PUTs multipart parts to it with presigned URLs.
